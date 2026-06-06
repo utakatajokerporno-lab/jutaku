@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>住宅ローン返済シミュレーター</title>
+  <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script crossorigin src="https://cdn.jsdelivr.net/npm/recharts@2.12.7/umd/Recharts.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.23.10/babel.min.js"></script>
+  <style>body{margin:0;padding:0;background:#f5f0e8}</style>
+</head>
+<body>
+  <div id="root"><div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;color:#7a6e60;font-size:0.9rem">読み込み中...</div></div>
+  <script type="text/babel">
+    const { useState, useMemo } = React;
+    const {
+      AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
+      Legend, BarChart, Bar, ReferenceLine
+    } = Recharts;
+
+import {
+  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
+  Legend, BarChart, Bar, ReferenceLine
+} from "recharts";
+
+// ─── ユーティリティ ──────────────────────────────────────────
+const fmt = (n) => Math.round(n).toLocaleString("ja-JP");
+const ymStr = ({ year, month }) => `${year}年${String(month).padStart(2, "0")}月`;
+const ymCmp = (a, b) => a.year !== b.year ? a.year - b.year : a.month - b.month;
+const addMonths = ({ year, month }, n) => {
+  const total = (year * 12 + month - 1) + n;
+  return { year: Math.floor(total / 12), month: (total % 12) + 1 };
+};
+
+// ─── 入力バグ修正：文字列をそのまま保持するヘルパー ─────────
+// parseInt/parseFloat が NaN を返す場合は空文字のままにして
+// 計算時だけ変換する。これにより「最後の1文字が消えない」バグを解消。
+const safeInt   = (v, fallback = 0) => { const n = parseInt(v);   return isNaN(n) ? fallback : n; };
+const safeFloat = (v, fallback = 0) => { const n = parseFloat(v); return isNaN(n) ? fallback : n; };
+
+// ─── サブコンポーネント（外部定義：再マウント防止） ──────────
+
+// 数値入力：value は文字列のまま管理し、onChange に生の文字列を渡す
+function InputField({ label, value, onChange, unit, min, max, step }) {
+  return (
+    <div className="field">
+      <label>{label}</label>
+      <div className="input-row">
+        <input type="number" value={value} min={min} max={max} step={step || "any"}
+          onChange={(e) => onChange(e.target.value)} />
+        <span className="unit">{unit}</span>
+      </div>
+    </div>
+  );
+}
+
+// 年月入力：year/month を文字列で管理
+function YMInput({ label, value, onChange }) {
+  return (
+    <div className="field">
+      <label>{label}</label>
+      <div style={{ display: "flex", gap: "0.4rem", alignItems: "center" }}>
+        <div className="input-row" style={{ flex: 1 }}>
+          <input type="number" value={value.year} min={1980} max={2100} step={1}
+            onChange={(e) => onChange({ ...value, year: e.target.value })} />
+          <span className="unit">年</span>
+        </div>
+        <div className="input-row" style={{ width: 72 }}>
+          <input type="number" value={value.month} min={1} max={12} step={1}
+            onChange={(e) => onChange({ ...value, month: e.target.value })} />
+          <span className="unit">月</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ymStr のために文字列を数値変換した {year,month} を返す
+const ymNum = (v) => ({ year: safeInt(v.year, 2000), month: Math.min(12, Math.max(1, safeInt(v.month, 1))) });
+
+function RateRow({ entry, onUpdate, onRemove, isBase }) {
+  return (
+    <div className="rate-change-row">
+      {isBase ? (
+        <span className="rate-change-label">当初金利</span>
+      ) : (
+        <div style={{ display: "flex", gap: "0.25rem", alignItems: "center" }}>
+          <div className="input-row" style={{ width: 58, padding: "0.28rem 0.38rem" }}>
+            <input type="number" value={entry.ym.year} min={1980} max={2100} step={1}
+              onChange={(e) => onUpdate({ ...entry, ym: { ...entry.ym, year: e.target.value } })} />
+          </div>
+          <span className="unit" style={{ fontSize: "0.64rem" }}>年</span>
+          <div className="input-row" style={{ width: 46, padding: "0.28rem 0.3rem" }}>
+            <input type="number" value={entry.ym.month} min={1} max={12} step={1}
+              onChange={(e) => onUpdate({ ...entry, ym: { ...entry.ym, month: e.target.value } })} />
+          </div>
+          <span className="unit" style={{ fontSize: "0.64rem" }}>月〜</span>
+        </div>
+      )}
+      <div className="input-row" style={{ flex: 1, padding: "0.3rem 0.5rem" }}>
+        <input type="number" value={entry.rate} min={0} max={20} step={0.01}
+          onChange={(e) => onUpdate({ ...entry, rate: e.target.value })} />
+        <span className="unit">%</span>
+      </div>
+      {!isBase && <button className="remove-btn" onClick={onRemove}>✕</button>}
+    </div>
+  );
+}
+
+function PrepayRow({ entry, onUpdate, onRemove }) {
+  const isReduction = (entry.type || "reduction") === "reduction";
+  return (
+    <div className="prepay-row-wrap">
+      <div className="rate-change-row">
+        <div style={{ display: "flex", gap: "0.25rem", alignItems: "center" }}>
+          <div className="input-row" style={{ width: 58, padding: "0.28rem 0.38rem" }}>
+            <input type="number" value={entry.ym.year} min={1980} max={2100} step={1}
+              onChange={(e) => onUpdate({ ...entry, ym: { ...entry.ym, year: e.target.value } })} />
+          </div>
+          <span className="unit" style={{ fontSize: "0.64rem" }}>年</span>
+          <div className="input-row" style={{ width: 46, padding: "0.28rem 0.3rem" }}>
+            <input type="number" value={entry.ym.month} min={1} max={12} step={1}
+              onChange={(e) => onUpdate({ ...entry, ym: { ...entry.ym, month: e.target.value } })} />
+          </div>
+          <span className="unit" style={{ fontSize: "0.64rem" }}>月</span>
+        </div>
+        <div className="input-row" style={{ flex: 1, padding: "0.3rem 0.5rem" }}>
+          <input type="number" value={entry.amount} min={1} step={10}
+            onChange={(e) => onUpdate({ ...entry, amount: e.target.value })} />
+          <span className="unit">万円</span>
+        </div>
+        <button className="remove-btn" onClick={onRemove}>✕</button>
+      </div>
+      <div className="prepay-type-row">
+        <button className={"prepay-type-btn" + (isReduction ? " active-green" : "")}
+          onClick={() => onUpdate({ ...entry, type: "reduction" })}>返済額軽減型</button>
+        <button className={"prepay-type-btn" + (!isReduction ? " active-ink" : "")}
+          onClick={() => onUpdate({ ...entry, type: "shortening" })}>期間短縮型</button>
+      </div>
+    </div>
+  );
+}
+
+function CustomTooltip({ active, payload, label }) {
+  if (!active || !payload || !payload.length) return null;
+  return (
+    <div style={{
+      background: "#1a1410", color: "#f5f0e8", padding: "0.7rem 1rem",
+      borderRadius: 2, fontSize: "0.7rem", fontFamily: "'DM Mono',monospace",
+      lineHeight: 1.9, border: "1px solid #3a3028", minWidth: 160,
+    }}>
+      <div style={{ color: "#b8932a", marginBottom: 3, fontWeight: 600 }}>{label}</div>
+      {payload.map((p, i) => (
+        <div key={i} style={{ color: p.color || "#f5f0e8" }}>
+          {p.name}：{fmt(p.value)} 万円
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ─── 計算ロジック ──────────────────────────────────────────────
+//
+// 【5年ルール・125%ルール】（元利均等かつ rule5year=true の場合のみ）
+//   5年ルール：金利変動があっても返済額は5年間（60回）固定。
+//              5年ごとに残高・残期間・現行金利で月次返済額を再計算。
+//   125%ルール：5年後の新返済額が旧返済額×125%を超える場合は125%に上限。
+//              上限を超えた分の利息は「未払い利息」として残高に加算される。
+//
+function calcLoan({ principal, startYM, totalMonths, repaymentType,
+                    rateSchedule, prepayments, bonusTotalInput, bonusPerYear,
+                    rule5year, rule125 }) {
+  if (principal <= 0 || totalMonths <= 0) return null;
+
+  const totalBonusCount = Math.floor(totalMonths / 12) * bonusPerYear
+    + (bonusPerYear === 2 ? Math.min(2, Math.floor((totalMonths % 12) / 6)) : 0);
+  const bonusTotalPrincipal = Math.min(bonusTotalInput, principal);
+  const bonusEach = totalBonusCount > 0 ? bonusTotalPrincipal / totalBonusCount : 0;
+  const normalPrincipal = principal - bonusTotalPrincipal;
+
+  const monthYM = (m) => addMonths(startYM, m - 1);
+
+  const getR = (m) => {
+    const ym = monthYM(m);
+    let rate = rateSchedule[0].rate;
+    for (const s of rateSchedule) if (ymCmp(s.ym, ym) <= 0) rate = s.rate;
+    return rate / 100 / 12;
+  };
+
+  const getPrepay = (m) => {
+    const ym = monthYM(m);
+    const hits = prepayments.filter(p => ymCmp(p.ym, ym) === 0);
+    if (!hits.length) return null;
+    return { amount: hits.reduce((s, p) => s + p.amount, 0), type: hits[0].type || "reduction" };
+  };
+
+  const calcFixed = (rem, r, n) => {
+    if (n <= 0 || rem <= 0) return 0;
+    if (r === 0) return rem / n;
+    return (rem * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
+  };
+
+  const normalPrincipalPerMonth = normalPrincipal / totalMonths;
+
+  let remNormal = normalPrincipal;
+  let remBonus  = bonusTotalPrincipal;
+  let totalInterest = 0, totalPayment = 0, unpaidInterestTotal = 0;
+  let firstMonthPayment = null, firstBonusExtra = null;
+  let currentFixed = 0;
+  // 5年ルール管理
+  let reviewCounter = 0;      // 5年ルール：次の見直しまでの残月数
+  let prevFixed = 0;           // 直前の返済額（125%上限計算用）
+  let needRecalc = true;
+  let actualEndMonth = totalMonths;
+  const paymentChangeLog = []; // [{ym, before, after, type}]
+
+  const monthlyData = [];
+  let cumP = 0, cumI = 0;
+
+  const rateChangeYMs = rateSchedule.filter((_, i) => i > 0).map(s => s.ym);
+  const prepayYMs = prepayments.map(p => p.ym);
+
+  let lockedFixed = false; // 期間短縮型：繰上げ後ずっと返済額を固定
+
+  for (let m = 1; m <= totalMonths; m++) {
+    const r = getR(m);
+    const rem = remNormal + remBonus;
+    if (rem < 0.01) { actualEndMonth = m - 1; break; }
+
+    // ─ 返済額の決定 ─
+    if (repaymentType === "equal_payment") {
+      const isRateChange = rateSchedule.some((s, i) => i > 0 && ymCmp(s.ym, monthYM(m)) === 0);
+
+      if (lockedFixed) {
+        // 期間短縮型：返済額を固定したまま（残高が早く減り完済が早まる）
+        if (rule5year) reviewCounter--; // 5年カウンタは継続
+      } else if (rule5year) {
+        // 5年ルール：60ヶ月ごと or 繰上返済後 or 初月に再計算
+        if (needRecalc || reviewCounter <= 0) {
+          const rawFixed = calcFixed(remNormal, r, totalMonths - m + 1);
+          if (prevFixed > 0 && rule125) {
+            currentFixed = Math.min(rawFixed, prevFixed * 1.25);
+          } else {
+            currentFixed = rawFixed;
+          }
+          prevFixed = currentFixed;
+          reviewCounter = 60;
+          needRecalc = false;
+        }
+        reviewCounter--;
+      } else {
+        // 通常（金利変更・繰上返済後に都度再計算）
+        if (needRecalc || m === 1 || isRateChange) {
+          currentFixed = calcFixed(remNormal, r, totalMonths - m + 1);
+          needRecalc = false;
+        }
+      }
+    }
+
+    // ─ 利息計算 ─
+    const interest = rem * r;
+
+    // ─ 通常月返済 ─
+    let normalRepaid = 0, monthPayment = 0, unpaidInterest = 0;
+    if (repaymentType === "equal_payment") {
+      if (currentFixed >= interest) {
+        normalRepaid = Math.min(currentFixed - interest, remNormal);
+        monthPayment = normalRepaid + interest;
+      } else {
+        // 125%上限で返済額が利息を下回る場合 → 未払い利息発生
+        monthPayment = currentFixed;
+        normalRepaid = 0;
+        unpaidInterest = interest - currentFixed;
+        unpaidInterestTotal += unpaidInterest;
+        remNormal += unpaidInterest; // 残高に加算
+      }
+      totalInterest += interest;
+      cumI += interest;
+    } else {
+      normalRepaid = Math.min(normalPrincipalPerMonth, remNormal);
+      monthPayment = normalRepaid + interest;
+      totalInterest += interest;
+      cumI += interest;
+    }
+
+    remNormal -= normalRepaid;
+    totalPayment += monthPayment;
+    cumP += normalRepaid;
+    if (firstMonthPayment === null) firstMonthPayment = monthPayment;
+
+    // ─ ボーナス月 ─
+    const ym = monthYM(m);
+    const isBonusMon = bonusEach > 0 && (
+      bonusPerYear === 2 ? (ym.month === 6 || ym.month === 12) : (ym.month === 12)
+    );
+    if (isBonusMon && remBonus > 0.01) {
+      const bonusRepaid = Math.min(bonusEach, remBonus);
+      remBonus -= bonusRepaid;
+      totalPayment += bonusRepaid;
+      cumP += bonusRepaid;
+      if (firstBonusExtra === null) firstBonusExtra = bonusRepaid;
+      if (repaymentType === "equal_payment" && !lockedFixed) needRecalc = true;
+    }
+
+    // ─ 繰上げ返済 ─
+    const prepayEntry = getPrepay(m);
+    if (prepayEntry) {
+      const prepay = prepayEntry.amount;
+      const prepayType = prepayEntry.type;
+      const totalRem = remNormal + remBonus;
+      if (prepay >= totalRem) {
+        totalPayment += totalRem; cumP += totalRem;
+        remNormal = 0; remBonus = 0;
+        monthlyData.push({ ym, remaining: 0, cumPrincipal: Math.round(cumP / 10000), cumInterest: Math.round(cumI / 10000) });
+        actualEndMonth = m;
+        break;
+      }
+      const nShare = totalRem > 0 ? remNormal / totalRem : 1;
+      remNormal -= prepay * nShare;
+      remBonus  -= prepay * (1 - nShare);
+      totalPayment += prepay; cumP += prepay;
+
+      if (repaymentType === "equal_payment") {
+        const nextR = getR(m + 1);
+        if (prepayType === "reduction") {
+          // 返済額軽減型：残期間そのままで残高を減らし月返済額を再計算
+          const remaining = totalMonths - m;
+          const newFixed = remaining > 0 ? calcFixed(remNormal, nextR, remaining) : 0;
+          paymentChangeLog.push({ ym, before: currentFixed, after: newFixed, type: "reduction" });
+          currentFixed = newFixed;
+          lockedFixed = false;
+          needRecalc = false;
+        } else {
+          // 期間短縮型：返済額を固定したまま残高を減らす（完済が早まる）
+          paymentChangeLog.push({ ym, before: currentFixed, after: currentFixed, type: "shortening" });
+          lockedFixed = true; // 返済額を残期間まで固定
+          needRecalc = false;
+        }
+        if (rule5year) { reviewCounter = 0; }
+      } else {
+        needRecalc = true;
+      }
+    }
+
+    if (remNormal < 0.01) remNormal = 0;
+    if (remBonus  < 0.01) remBonus  = 0;
+
+    monthlyData.push({
+      ym,
+      remaining:    Math.round((remNormal + remBonus) / 10000),
+      cumPrincipal: Math.round(cumP / 10000),
+      cumInterest:  Math.round(cumI / 10000),
+    });
+  }
+
+  // ─ 年次サンプリング ─
+  const yearlyData = [];
+  yearlyData.push({ label: ymStr(startYM) + "（開始）", remaining: Math.round(principal / 10000), cumPrincipal: 0, cumInterest: 0 });
+  for (let i = 0; i < monthlyData.length; i++) {
+    const d = monthlyData[i];
+    const isAnnual = d.ym.month === startYM.month && i > 0;
+    const isLast   = i === monthlyData.length - 1;
+    if (isAnnual || isLast) {
+      yearlyData.push({ label: ymStr(d.ym), remaining: d.remaining, cumPrincipal: d.cumPrincipal, cumInterest: d.cumInterest });
+    }
+  }
+
+  const endYM = addMonths(startYM, (actualEndMonth || totalMonths) - 1);
+
+  return {
+    monthlyPayment: firstMonthPayment,
+    bonusPaymentAmt: firstBonusExtra,
+    totalBonusCount,
+    bonusEachActual: bonusEach,
+    totalPayment,
+    totalInterest,
+    unpaidInterestTotal,
+    interestRatio: totalPayment > 0 ? (totalInterest / totalPayment) * 100 : 0,
+    principal,
+    endYM,
+    actualEndMonth,
+    yearlyData,
+    rateChangeYMs,
+    prepayYMs,
+    paymentChangeLog,
+  };
+}
+
+function ScrollableChart({ data, height = 240, children }) {
+  const chartWidth = Math.max(data.length * 38, 480);
+  return (
+    <div style={{ overflowX: "auto", overflowY: "hidden", WebkitOverflowScrolling: "touch" }}>
+      <div style={{ width: chartWidth, minWidth: "100%" }}>
+        {children(chartWidth, height)}
+      </div>
+    </div>
+  );
+}
+
+const today = new Date();
+
+export default function MortgageSimulator() {
+  const [loanAmount,    setLoanAmount]    = useState("3000");
+  const [loanYears,     setLoanYears]     = useState("35");
+  const [startYM,       setStartYM]       = useState({ year: String(today.getFullYear()), month: String(today.getMonth() + 1) });
+  const [repaymentType, setRepaymentType] = useState("equal_payment");
+  const [bonusPayment,  setBonusPayment]  = useState("0");
+  const [bonusPerYear,  setBonusPerYear]  = useState(2);
+  const [rule5year,     setRule5year]     = useState(false);
+  const [rule125,       setRule125]       = useState(false);
+  const [activeTab,     setActiveTab]     = useState("summary");
+
+  const [rateEntries, setRateEntries] = useState([
+    { id: 1, ym: { year: String(today.getFullYear()), month: String(today.getMonth() + 1) }, rate: "1.5" },
+  ]);
+  const [prepayEntries, setPrepayEntries] = useState([]);
+
+  // ─ 保存・読み込み ─
+  const SAVE_KEY = "mortgage_sim_v1";
+  const [saveMsg, setSaveMsg] = useState("");
+
+  const handleSave = () => {
+    const data = { loanAmount, loanYears, startYM, repaymentType,
+      bonusPayment, bonusPerYear, rule5year, rule125, rateEntries, prepayEntries };
+    try {
+      localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+      setSaveMsg("保存しました ✓"); setTimeout(() => setSaveMsg(""), 2500);
+    } catch { setSaveMsg("保存に失敗しました"); }
+  };
+
+  const handleLoad = () => {
+    try {
+      const raw = localStorage.getItem(SAVE_KEY);
+      if (!raw) { setSaveMsg("保存データがありません"); setTimeout(() => setSaveMsg(""), 2500); return; }
+      const d = JSON.parse(raw);
+      if (d.loanAmount)    setLoanAmount(d.loanAmount);
+      if (d.loanYears)     setLoanYears(d.loanYears);
+      if (d.startYM)       setStartYM(d.startYM);
+      if (d.repaymentType) setRepaymentType(d.repaymentType);
+      if (d.bonusPayment)  setBonusPayment(d.bonusPayment);
+      if (d.bonusPerYear !== undefined) setBonusPerYear(d.bonusPerYear);
+      if (typeof d.rule5year === "boolean") setRule5year(d.rule5year);
+      if (typeof d.rule125  === "boolean") setRule125(d.rule125);
+      if (d.rateEntries)   setRateEntries(d.rateEntries);
+      if (d.prepayEntries) setPrepayEntries(d.prepayEntries);
+      setSaveMsg("読み込みました ✓"); setTimeout(() => setSaveMsg(""), 2500);
+    } catch { setSaveMsg("読み込みに失敗しました"); }
+  };
+
+  const handleClear = () => {
+    if (!window.confirm("保存データを削除しますか？")) return;
+    localStorage.removeItem(SAVE_KEY);
+    setSaveMsg("削除しました"); setTimeout(() => setSaveMsg(""), 2500);
+  };
+
+  const startYMNum  = ymNum(startYM);
+  const loanYearsNum = safeInt(loanYears, 35) || 35;
+  const totalMonths  = loanYearsNum * 12;
+  const endYMCalc    = addMonths(startYMNum, totalMonths - 1);
+
+  const addRateEntry = () => {
+    const last = rateEntries[rateEntries.length - 1];
+    const next = addMonths(ymNum(last.ym), 12);
+    setRateEntries(prev => [...prev, { id: Date.now(), ym: { year: String(next.year), month: String(next.month) }, rate: last.rate }]);
+  };
+  const updateRateEntry = (id, upd) => setRateEntries(prev => prev.map(e => e.id === id ? { ...e, ...upd } : e));
+  const removeRateEntry = (id)      => setRateEntries(prev => prev.filter(e => e.id !== id));
+
+  const addPrepayEntry = () => {
+    const ym = addMonths(startYMNum, 60);
+    setPrepayEntries(prev => [...prev, { id: Date.now(), ym: { year: String(ym.year), month: String(ym.month) }, amount: "100", type: "reduction" }]);
+  };
+  const updatePrepayEntry = (id, upd) => setPrepayEntries(prev => prev.map(e => e.id === id ? { ...e, ...upd } : e));
+  const removePrepayEntry = (id)      => setPrepayEntries(prev => prev.filter(e => e.id !== id));
+
+  const rateSchedule = useMemo(() =>
+    [...rateEntries]
+      .map(e => ({ ym: ymNum(e.ym), rate: safeFloat(e.rate, 0) }))
+      .sort((a, b) => ymCmp(a.ym, b.ym)),
+    [rateEntries]
+  );
+
+  const prepayments = useMemo(() =>
+    [...prepayEntries]
+      .map(e => ({ ym: ymNum(e.ym), amount: safeFloat(e.amount, 0) * 10000, type: e.type || "reduction" }))
+      .filter(e => e.amount > 0)
+      .sort((a, b) => ymCmp(a.ym, b.ym)),
+    [prepayEntries]
+  );
+
+  const result = useMemo(() => {
+    const principal       = safeFloat(loanAmount, 0) * 10000;
+    const bonusTotalInput = safeFloat(bonusPayment, 0) * 10000;
+    if (principal <= 0 || totalMonths <= 0 || !rateSchedule.length) return null;
+    return calcLoan({ principal, startYM: startYMNum, totalMonths, repaymentType,
+                      rateSchedule, prepayments, bonusTotalInput, bonusPerYear,
+                      rule5year, rule125 });
+  }, [loanAmount, startYMNum.year, startYMNum.month, totalMonths, repaymentType,
+      bonusPayment, bonusPerYear, rule5year, rule125, rateSchedule, prepayments]);
+
+
+  // 繰上げ返済なしのベースライン（繰上げある時だけ計算）
+  const baseline = useMemo(() => {
+    if (!prepayments.length) return null;
+    const principal       = safeFloat(loanAmount, 0) * 10000;
+    const bonusTotalInput = safeFloat(bonusPayment, 0) * 10000;
+    if (principal <= 0 || totalMonths <= 0 || !rateSchedule.length) return null;
+    return calcLoan({ principal, startYM: startYMNum, totalMonths, repaymentType,
+                      rateSchedule, prepayments: [], bonusTotalInput, bonusPerYear,
+                      rule5year, rule125 });
+  }, [loanAmount, startYMNum.year, startYMNum.month, totalMonths, repaymentType,
+      bonusPayment, bonusPerYear, rule5year, rule125, rateSchedule, prepayments]);
+  const chartData = useMemo(() => {
+    if (!result) return [];
+    const baseMap = {};
+    if (baseline) {
+      for (const d of baseline.yearlyData) baseMap[d.label] = d.remaining;
+    }
+    const remKey = baseline ? "残高（繰上あり）" : "残高";
+    return result.yearlyData.map(d => ({
+      key: d.label,
+      [remKey]: d.remaining,
+      "累積元本": d.cumPrincipal,
+      "累積利息": d.cumInterest,
+      ...(baseline ? { "残高（繰上なし）": baseMap[d.label] ?? null } : {}),
+    }));
+  }, [result, baseline]);
+
+  // 月次返済額の推移チャート用データ（返済額軽減型繰上げがある元利均等のみ）
+  const paymentChartData = useMemo(() => {
+    if (!result || repaymentType !== "equal_payment") return [];
+    if (!result.paymentChangeLog || !result.paymentChangeLog.some(l => l.type === "reduction")) return [];
+    const pts = [{ key: "開始時", "月返済額": Math.round(result.monthlyPayment) }];
+    for (const l of result.paymentChangeLog) {
+      if (l.type === "reduction") {
+        pts.push({ key: ymStr(l.ym) + "繰上前", "月返済額": Math.round(l.before) });
+        pts.push({ key: ymStr(l.ym) + "繰上後", "月返済額": Math.round(l.after) });
+      }
+    }
+    pts.push({ key: ymStr(result.endYM) + "完済", "月返済額": 0 });
+    return pts;
+  }, [result, repaymentType]);
+
+  const refLineKeys = useMemo(() => {
+    if (!result || !chartData.length) return [];
+    const lines = [];
+    for (const ym of result.rateChangeYMs) {
+      const ymLabel = ymStr(ym);
+      const hit = chartData.find(d => d.key.includes(String(ym.year)));
+      if (hit) lines.push({ key: hit.key, color: "#b8932a" });
+    }
+    for (const ym of result.prepayYMs) {
+      const hit = chartData.find(d => d.key.includes(String(ym.year)));
+      if (hit) lines.push({ key: hit.key, color: "#2a6e4e" });
+    }
+    return lines;
+  }, [result, chartData]);
+
+  const axisStyle = { fontFamily: "'DM Mono',monospace", fontSize: 9 };
+
+  return (
+    <div className="app">
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@400;500;600;700&family=DM+Mono:wght@300;400;500&display=swap');
+        *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+        :root{
+          --ink:#1a1410;--paper:#f5f0e8;--paper2:#ede8de;
+          --accent:#c4420a;--accent2:#8a6e3e;--border:#c8bfae;
+          --muted:#7a6e60;--gold:#b8932a;--green:#2a6e4e;
+        }
+        body{background:var(--paper)}
+        .app{font-family:'Shippori Mincho',serif;background:var(--paper);min-height:100vh;color:var(--ink)}
+        .header{background:var(--ink);color:var(--paper);padding:1.2rem 2rem 1rem;position:relative;overflow:hidden}
+        .header::before{content:'';position:absolute;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,var(--accent),var(--gold),var(--accent))}
+        .header-label{font-family:'DM Mono',monospace;font-size:0.56rem;letter-spacing:0.25em;text-transform:uppercase;color:var(--gold);margin-bottom:0.2rem}
+        .header h1{font-size:clamp(1rem,2.8vw,1.5rem);font-weight:700;letter-spacing:0.04em}
+        .header-sub{font-size:0.63rem;color:#a09588;margin-top:0.2rem;font-family:'DM Mono',monospace}
+        .main{display:grid;grid-template-columns:320px 1fr;max-width:1120px;margin:0 auto}
+        @media(max-width:760px){.main{grid-template-columns:1fr}}
+        .panel-left{padding:1.2rem;border-right:1px solid var(--border);overflow-y:auto;max-height:calc(100vh - 72px)}
+        .section-title{font-family:'DM Mono',monospace;font-size:0.53rem;letter-spacing:0.2em;text-transform:uppercase;color:var(--accent2);margin-bottom:0.85rem;padding-bottom:0.3rem;border-bottom:1px solid var(--border)}
+        .fields{display:flex;flex-direction:column;gap:0.8rem}
+        .field label{display:block;font-size:0.71rem;color:var(--muted);margin-bottom:0.2rem;font-weight:500}
+        .input-row{display:flex;align-items:center;gap:0.4rem;background:white;border:1px solid var(--border);border-radius:2px;padding:0.37rem 0.6rem;transition:border-color 0.18s}
+        .input-row:focus-within{border-color:var(--accent);box-shadow:0 0 0 2px rgba(196,66,10,0.08)}
+        .input-row input{border:none;outline:none;background:transparent;font-family:'DM Mono',monospace;font-size:0.87rem;font-weight:500;color:var(--ink);width:100%;text-align:right}
+        .input-row input::-webkit-inner-spin-button,.input-row input::-webkit-outer-spin-button{opacity:0.4}
+        .unit{font-size:0.67rem;color:var(--muted);white-space:nowrap;font-family:'DM Mono',monospace}
+        .select-group{display:flex;gap:0.35rem}
+        .select-btn{flex:1;padding:0.37rem 0.25rem;border:1px solid var(--border);background:white;font-family:'Shippori Mincho',serif;font-size:0.71rem;cursor:pointer;border-radius:2px;color:var(--muted);transition:all 0.15s;text-align:center}
+        .select-btn.active{background:var(--ink);border-color:var(--ink);color:var(--paper);font-weight:600}
+        .divider{height:1px;background:var(--border);margin:0.5rem 0}
+        .bonus-grid{display:grid;grid-template-columns:1fr 1fr;gap:0.6rem}
+        .rate-schedule{display:flex;flex-direction:column;gap:0.42rem}
+        .rate-change-row{display:flex;align-items:center;gap:0.3rem;flex-wrap:nowrap}
+        .rate-change-label{font-family:'DM Mono',monospace;font-size:0.64rem;color:var(--muted);white-space:nowrap;min-width:46px}
+        .add-btn{width:100%;margin-top:0.32rem;padding:0.36rem;border:1px dashed var(--border);background:transparent;font-family:'Shippori Mincho',serif;font-size:0.69rem;cursor:pointer;border-radius:2px;transition:all 0.15s;text-align:center}
+        .add-btn.gold{color:var(--gold);border-color:var(--gold)}
+        .add-btn.green{color:var(--green);border-color:var(--green)}
+        .add-btn:hover{background:var(--paper2)}
+        .remove-btn{width:20px;height:20px;flex-shrink:0;border:1px solid var(--border);background:white;color:var(--muted);font-size:0.55rem;cursor:pointer;border-radius:2px;display:flex;align-items:center;justify-content:center;transition:all 0.15s}
+        .remove-btn:hover{background:var(--accent);border-color:var(--accent);color:white}
+        /* トグルスイッチ */
+        .toggle-row{display:flex;align-items:center;justify-content:space-between;padding:0.35rem 0}
+        .toggle-label{font-size:0.72rem;color:var(--ink);font-weight:500}
+        .toggle-sub{font-size:0.6rem;color:var(--muted);margin-top:0.08rem}
+        .toggle-wrap{position:relative;width:36px;height:20px;flex-shrink:0}
+        .toggle-wrap input{opacity:0;width:0;height:0;position:absolute}
+        .toggle-track{position:absolute;inset:0;background:var(--border);border-radius:10px;cursor:pointer;transition:background 0.2s}
+        .toggle-wrap input:checked + .toggle-track{background:var(--accent2)}
+        .toggle-track::after{content:'';position:absolute;width:14px;height:14px;border-radius:50%;background:white;top:3px;left:3px;transition:transform 0.2s;box-shadow:0 1px 3px rgba(0,0,0,0.2)}
+        .toggle-wrap input:checked + .toggle-track::after{transform:translateX(16px)}
+        .rule-box{background:var(--paper2);border:1px solid var(--border);border-radius:2px;padding:0.65rem 0.75rem;display:flex;flex-direction:column;gap:0.4rem}
+        .rule-indent{opacity:0.4;pointer-events:none;transition:opacity 0.2s}
+        .rule-indent.enabled{opacity:1;pointer-events:auto}
+        /* 右パネル */
+        .panel-right{padding:1.2rem;display:flex;flex-direction:column;gap:0.82rem;overflow-y:auto;max-height:calc(100vh - 72px)}
+        .tabs{display:flex;border-bottom:1px solid var(--border)}
+        .tab-btn{padding:0.4rem 1rem;font-family:'DM Mono',monospace;font-size:0.57rem;letter-spacing:0.15em;text-transform:uppercase;cursor:pointer;background:transparent;border:none;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px;transition:all 0.15s}
+        .tab-btn.active{color:var(--ink);border-bottom-color:var(--accent)}
+        .result-main{background:var(--ink);color:var(--paper);padding:1rem 1.2rem;border-radius:2px;position:relative;overflow:hidden}
+        .result-main::after{content:'¥';position:absolute;right:-0.3rem;top:-0.5rem;font-size:3.8rem;color:rgba(255,255,255,0.04);font-family:'DM Mono',monospace;line-height:1}
+        .result-main-label{font-family:'DM Mono',monospace;font-size:0.52rem;letter-spacing:0.2em;text-transform:uppercase;color:var(--gold);margin-bottom:0.2rem}
+        .result-main-value{font-family:'DM Mono',monospace;font-size:clamp(1.4rem,3vw,1.85rem);font-weight:500;letter-spacing:-0.02em}
+        .result-main-unit{font-size:0.68rem;margin-left:0.18rem;opacity:0.7}
+        .result-main-sub{font-size:0.59rem;opacity:0.5;margin-top:0.12rem;font-family:'DM Mono',monospace}
+        .bonus-month-card{background:var(--paper2);border:1px solid var(--border);border-left:3px solid var(--gold);padding:0.72rem 1rem;border-radius:2px;display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+        .bmc-item{display:flex;flex-direction:column;gap:0.12rem}
+        .bmc-label{font-family:'DM Mono',monospace;font-size:0.5rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--muted)}
+        .bmc-value{font-family:'DM Mono',monospace;font-size:0.87rem;font-weight:500;color:var(--ink)}
+        .bmc-value.gold{color:var(--gold)}
+        .bmc-value.accent{color:var(--accent)}
+        .bmc-op{font-size:0.8rem;color:var(--muted);line-height:1}
+        .bmc-note{font-family:'DM Mono',monospace;font-size:0.57rem;color:var(--muted);width:100%;margin-top:0.1rem}
+        .result-grid{display:grid;grid-template-columns:1fr 1fr;gap:0.48rem}
+        .result-card{background:white;border:1px solid var(--border);padding:0.68rem 0.82rem;border-radius:2px}
+        .result-card-label{font-family:'DM Mono',monospace;font-size:0.49rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--muted);margin-bottom:0.2rem}
+        .result-card-value{font-family:'DM Mono',monospace;font-size:0.86rem;font-weight:500;color:var(--ink)}
+        .result-card.accent .result-card-value{color:var(--accent)}
+        .result-card.green .result-card-value{color:var(--green)}
+        .result-card.warn .result-card-value{color:var(--gold)}
+        .bar-section{background:white;border:1px solid var(--border);padding:0.82rem;border-radius:2px}
+        .bar-label{font-family:'DM Mono',monospace;font-size:0.49rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--muted);margin-bottom:0.48rem}
+        .bar-track{height:8px;background:var(--paper2);border-radius:2px;overflow:hidden;display:flex;margin-bottom:0.4rem}
+        .bar-fill-p{background:var(--ink);height:100%;transition:width 0.6s cubic-bezier(0.4,0,0.2,1)}
+        .bar-fill-i{background:var(--accent);height:100%;transition:width 0.6s cubic-bezier(0.4,0,0.2,1)}
+        .bar-legend{display:flex;gap:0.85rem;font-size:0.62rem;color:var(--muted);font-family:'DM Mono',monospace}
+        .bar-legend-item{display:flex;align-items:center;gap:0.26rem}
+        .ldot{width:7px;height:7px;border-radius:1px;flex-shrink:0}
+        .note{font-size:0.61rem;color:var(--muted);line-height:1.75;padding:0.58rem 0.72rem;background:var(--paper2);border-left:2px solid var(--border)}
+        .note.warn{border-left-color:var(--gold)}
+        .result-null{display:flex;align-items:center;justify-content:center;height:150px;color:var(--muted);font-size:0.78rem;text-align:center;line-height:1.8}
+        .chart-block{background:white;border:1px solid var(--border);border-radius:2px;padding:1rem 0 0.65rem}
+        .chart-title{font-family:'DM Mono',monospace;font-size:0.52rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--muted);margin-bottom:0.6rem;padding-left:0.85rem}
+        .chart-hint{font-family:'DM Mono',monospace;font-size:0.54rem;color:var(--muted);padding:0 0.85rem 0.5rem;opacity:0.65}
+        .prepay-diff-card{background:linear-gradient(135deg,#f0f7f4,#e8f4ef);border:1px solid #a8d4bc;border-left:3px solid var(--green);border-radius:2px;padding:0.85rem 1rem;margin-bottom:0}
+        .pdc-title{font-family:'DM Mono',monospace;font-size:0.58rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--green);margin-bottom:0.65rem;display:flex;align-items:center;gap:0.4rem}
+        .pdc-icon{font-size:0.85rem}
+        .pdc-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:0.6rem}
+        .pdc-item{background:white;border:1px solid #c8e8d8;border-radius:2px;padding:0.6rem 0.75rem}
+        .pdc-label{font-family:'DM Mono',monospace;font-size:0.49rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--muted);margin-bottom:0.22rem}
+        .pdc-value{font-family:'DM Mono',monospace;font-size:0.95rem;font-weight:600;margin-bottom:0.15rem}
+        .pdc-value.green{color:var(--green)}
+        .pdc-sub{font-family:'DM Mono',monospace;font-size:0.57rem;color:var(--muted)}
+        .pdc-item-wide{grid-column:span 1}
+        .prepay-row-wrap{display:flex;flex-direction:column;gap:0.28rem}
+        .prepay-type-row{display:flex;gap:0.3rem}
+        .prepay-type-btn{flex:1;padding:0.26rem 0.3rem;border:1px solid var(--border);background:white;font-family:'Shippori Mincho',serif;font-size:0.65rem;cursor:pointer;border-radius:2px;color:var(--muted);transition:all 0.15s;text-align:center}
+        .prepay-type-btn.active-green{background:var(--green);border-color:var(--green);color:white;font-weight:600}
+        .prepay-type-btn.active-ink{background:var(--ink);border-color:var(--ink);color:white;font-weight:600}
+        .save-bar{display:flex;align-items:center;gap:0.4rem;flex-shrink:0;margin-top:0.15rem;flex-wrap:wrap}
+        .save-btn{padding:0.32rem 0.65rem;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.25);color:var(--paper);font-family:'Shippori Mincho',serif;font-size:0.7rem;border-radius:2px;cursor:pointer;transition:all 0.15s;white-space:nowrap}
+        .save-btn:hover{background:rgba(255,255,255,0.22)}
+        .save-btn-del{opacity:0.55}
+        .save-btn-del:hover{background:rgba(196,66,10,0.45);opacity:1;border-color:rgba(196,66,10,0.6)}
+        .save-msg{font-family:'DM Mono',monospace;font-size:0.63rem;color:var(--gold);white-space:nowrap}
+      `}</style>
+
+      <div className="header">
+        <div style={{ display:"flex", alignItems:"flex-start", justifyContent:"space-between", gap:"1rem" }}>
+          <div>
+            <div className="header-label">Financial Tool</div>
+            <h1>住宅ローン返済シミュレーター</h1>
+            <div className="header-sub">Mortgage Repayment Calculator — Variable Rate, 5-Year Rule &amp; Prepayment</div>
+          </div>
+          <div className="save-bar">
+            <button className="save-btn" onClick={handleSave}>💾 保存</button>
+            <button className="save-btn" onClick={handleLoad}>📂 読込</button>
+            <button className="save-btn save-btn-del" onClick={handleClear}>🗑</button>
+            {saveMsg && <span className="save-msg">{saveMsg}</span>}
+          </div>
+        </div>
+      </div>
+
+      <div className="main">
+        {/* 左パネル */}
+        <div className="panel-left">
+          <div className="section-title">基本条件 / Parameters</div>
+          <div className="fields">
+            <InputField label="借入金額" value={loanAmount} onChange={setLoanAmount} unit="万円" min="100" step="50" />
+            <YMInput label="ローン開始年月" value={startYM} onChange={setStartYM} />
+            <InputField label="返済期間" value={loanYears} onChange={setLoanYears} unit="年" min="1" max="50" step="1" />
+            <div className="field">
+              <label>ローン終了年月（自動計算）</label>
+              <div style={{ fontFamily:"'DM Mono',monospace", fontSize:"0.95rem", fontWeight:600,
+                color:"var(--accent2)", padding:"0.3rem 0", letterSpacing:"0.02em" }}>
+                {ymStr(endYMCalc)}
+                {result && result.actualEndMonth < totalMonths && (
+                  <span style={{ color:"var(--green)", marginLeft:"0.6rem", fontSize:"0.75rem" }}>
+                    → 繰上完済 {ymStr(result.endYM)}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="field">
+              <label>返済方式</label>
+              <div className="select-group">
+                {[["equal_payment","元利均等"],["equal_principal","元金均等"]].map(([v,l]) => (
+                  <button key={v} className={`select-btn ${repaymentType===v?"active":""}`} onClick={()=>setRepaymentType(v)}>{l}</button>
+                ))}
+              </div>
+            </div>
+
+            {/* 5年ルール・125%ルール */}
+            <div className="divider"/>
+            <div className="section-title" style={{marginBottom:"0.62rem"}}>返済額見直しルール / Review Rules</div>
+            <div className="rule-box">
+              <div className="toggle-row">
+                <div>
+                  <div className="toggle-label">5年ごと返済額見直し</div>
+                  <div className="toggle-sub">金利変動後も5年間は返済額を固定</div>
+                </div>
+                <label className="toggle-wrap">
+                  <input type="checkbox" checked={rule5year} onChange={e => setRule5year(e.target.checked)} />
+                  <span className="toggle-track"/>
+                </label>
+              </div>
+              <div className={`toggle-row rule-indent ${rule5year ? "enabled" : ""}`}>
+                <div>
+                  <div className="toggle-label">125%ルール</div>
+                  <div className="toggle-sub">5年後の返済額増加を125%以内に制限</div>
+                </div>
+                <label className="toggle-wrap">
+                  <input type="checkbox" checked={rule125} disabled={!rule5year}
+                    onChange={e => setRule125(e.target.checked)} />
+                  <span className="toggle-track"/>
+                </label>
+              </div>
+            </div>
+
+            <div className="divider"/>
+            <div className="section-title" style={{marginBottom:"0.62rem"}}>金利設定 / Interest Rate</div>
+            <div className="rate-schedule">
+              {rateEntries.map((entry, idx) => (
+                <RateRow key={entry.id} entry={entry} isBase={idx === 0}
+                  onUpdate={(u) => updateRateEntry(entry.id, u)}
+                  onRemove={() => removeRateEntry(entry.id)} />
+              ))}
+              {rateEntries.length < 8 && (
+                <button className="add-btn gold" onClick={addRateEntry}>＋ 金利変更を追加</button>
+              )}
+            </div>
+
+            <div className="divider"/>
+            <div className="section-title" style={{marginBottom:"0.62rem"}}>ボーナス返済 / Bonus</div>
+            <div className="bonus-grid">
+              <InputField label="ボーナス返済分の元本（総額）" value={bonusPayment} onChange={setBonusPayment} unit="万円" min="0" step="10" />
+              <div className="field">
+                <label>支払い回数</label>
+                <div className="select-group">
+                  {[[2,"年2回"],[1,"年1回"]].map(([v,l]) => (
+                    <button key={v} className={`select-btn ${bonusPerYear===v?"active":""}`} onClick={()=>setBonusPerYear(v)}>{l}</button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="divider"/>
+            <div className="section-title" style={{marginBottom:"0.62rem"}}>繰上げ返済 / Prepayment</div>
+            <div className="rate-schedule">
+              {prepayEntries.map(entry => (
+                <PrepayRow key={entry.id} entry={entry}
+                  onUpdate={(u) => updatePrepayEntry(entry.id, u)}
+                  onRemove={() => removePrepayEntry(entry.id)} />
+              ))}
+              {prepayEntries.length < 10 && (
+                <button className="add-btn green" onClick={addPrepayEntry}>＋ 繰上げ返済を追加</button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* 右パネル */}
+        <div className="panel-right">
+          <div className="tabs">
+            <button className={`tab-btn ${activeTab==="summary"?"active":""}`} onClick={()=>setActiveTab("summary")}>試算結果</button>
+            <button className={`tab-btn ${activeTab==="chart"?"active":""}`} onClick={()=>setActiveTab("chart")}>返済推移グラフ</button>
+          </div>
+
+          {!result ? (
+            <div className="result-null">有効な値を入力してください</div>
+          ) : activeTab === "summary" ? (
+            <>
+              <div className="result-main">
+                <div className="result-main-label">
+                  毎月の返済額{repaymentType==="equal_principal"?" (初回)":""}
+                  {rule5year?" — 5年ルール適用":""}
+                </div>
+                <div className="result-main-value">
+                  {fmt(result.monthlyPayment)}<span className="result-main-unit">円</span>
+                </div>
+                {repaymentType==="equal_principal" && <div className="result-main-sub">以降、毎月逓減</div>}
+                {rule5year && <div className="result-main-sub">5年ごとに返済額を見直し{rule125?" / 125%上限あり":""}</div>}
+              </div>
+
+              {result.bonusPaymentAmt > 0 && (
+                <div className="bonus-month-card">
+                  <div className="bmc-item">
+                    <div className="bmc-label">通常月 返済額</div>
+                    <div className="bmc-value">{fmt(result.monthlyPayment)} 円</div>
+                  </div>
+                  <div className="bmc-op">＋</div>
+                  <div className="bmc-item">
+                    <div className="bmc-label">ボーナス加算額（元本）</div>
+                    <div className="bmc-value gold">{fmt(result.bonusPaymentAmt)} 円</div>
+                  </div>
+                  <div className="bmc-op">＝</div>
+                  <div className="bmc-item">
+                    <div className="bmc-label">ボーナス月 合計支払</div>
+                    <div className="bmc-value accent">{fmt(result.monthlyPayment + result.bonusPaymentAmt)} 円</div>
+                  </div>
+                  <div className="bmc-note">
+                    ボーナス担当元本 {fmt(result.bonusEachActual * result.totalBonusCount)} 円
+                    ÷ {result.totalBonusCount} 回 ＝ 1回 {fmt(result.bonusEachActual)} 円
+                  </div>
+                </div>
+              )}
+
+              {baseline && (
+                <div className="prepay-diff-card">
+                  <div className="pdc-title">
+                    <span className="pdc-icon">⚡</span>　繰上げ返済による効果
+                  </div>
+                  <div className="pdc-grid">
+                    <div className="pdc-item">
+                      <div className="pdc-label">利息削減額</div>
+                      <div className="pdc-value green">
+                        ▼ {fmt(baseline.totalInterest - result.totalInterest)} 円
+                      </div>
+                      <div className="pdc-sub">
+                        {fmt(baseline.totalInterest)}円 → {fmt(result.totalInterest)}円
+                      </div>
+                    </div>
+                    <div className="pdc-item">
+                      <div className="pdc-label">総返済額の削減</div>
+                      <div className="pdc-value green">
+                        ▼ {fmt(baseline.totalPayment - result.totalPayment)} 円
+                      </div>
+                      <div className="pdc-sub">
+                        {fmt(baseline.totalPayment)}円 → {fmt(result.totalPayment)}円
+                      </div>
+                    </div>
+                    {result.actualEndMonth < totalMonths && (
+                      <div className="pdc-item">
+                        <div className="pdc-label">期間短縮</div>
+                        <div className="pdc-value green">
+                          ▼ {Math.round((baseline.actualEndMonth - result.actualEndMonth) / 12 * 10) / 10} 年
+                        </div>
+                        <div className="pdc-sub">
+                          {ymStr(baseline.endYM)} → {ymStr(result.endYM)}
+                        </div>
+                      </div>
+                    )}
+                    {repaymentType === "equal_payment" && result.paymentChangeLog
+                      .filter(l => l.type === "reduction")
+                      .map((l, i) => (
+                        <div key={i} className="pdc-item pdc-item-wide">
+                          <div className="pdc-label">{ymStr(l.ym)} 以降の月返済額</div>
+                          <div className="pdc-value green">
+                            ▼ {fmt(Math.round(l.before - l.after))} 円/月
+                          </div>
+                          <div className="pdc-sub">
+                            {fmt(Math.round(l.before))} 円 → {fmt(Math.round(l.after))} 円
+                          </div>
+                        </div>
+                      ))
+                    }
+                  </div>
+                </div>
+              )}
+              <div className="result-grid">
+                {[
+                  ["総返済額",   fmt(result.totalPayment)+"円",             "accent", false],
+                  ["利息合計",   fmt(result.totalInterest)+"円",            "accent", false],
+                  ["借入元本",   fmt(result.principal)+"円",                "",       false],
+                  ["利息割合",   result.interestRatio.toFixed(1)+"%",       "accent", false],
+                  ["返済終了",   ymStr(result.endYM),                       result.actualEndMonth < totalMonths ? "green" : "", false],
+                  ["期間短縮",   result.actualEndMonth < totalMonths
+                    ? `${Math.round((totalMonths - result.actualEndMonth)/12*10)/10}年 短縮`
+                    : "なし",                                               result.actualEndMonth < totalMonths ? "green" : "", false],
+                  ...(result.unpaidInterestTotal > 0 ? [
+                    ["未払利息累計", fmt(result.unpaidInterestTotal)+"円",  "warn",  false],
+                    ["125%上限適用", "あり",                               "warn",  false],
+                  ] : []),
+                ].map(([label, value, cls]) => (
+                  <div key={label} className={`result-card${cls?" "+cls:""}`}>
+                    <div className="result-card-label">{label}</div>
+                    <div className="result-card-value">{value}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="bar-section">
+                <div className="bar-label">元本 vs 利息 の構成比</div>
+                <div className="bar-track">
+                  <div className="bar-fill-p" style={{width:`${100-result.interestRatio}%`}}/>
+                  <div className="bar-fill-i" style={{width:`${result.interestRatio}%`}}/>
+                </div>
+                <div className="bar-legend">
+                  <div className="bar-legend-item"><div className="ldot" style={{background:"var(--ink)"}}/>元本 {(100-result.interestRatio).toFixed(1)}%</div>
+                  <div className="bar-legend-item"><div className="ldot" style={{background:"var(--accent)"}}/>利息 {result.interestRatio.toFixed(1)}%</div>
+                </div>
+              </div>
+
+              {result.unpaidInterestTotal > 0 && (
+                <div className="note warn">
+                  ⚠️ 125%ルール適用中に返済額が利息を下回る期間があります。未払い利息 {fmt(result.unpaidInterestTotal)} 円が残高に加算されています。
+                </div>
+              )}
+              {rateEntries.length > 1 && (
+                <div className="note">💡 金利変更：{rateEntries.map((e,i)=>i===0?`当初 ${e.rate}%`:` → ${ymStr(ymNum(e.ym))}〜 ${e.rate}%`).join("")}</div>
+              )}
+              {prepayEntries.length > 0 && (
+                <div className="note">💡 繰上げ返済：{prepayEntries.map(e=>`${ymStr(ymNum(e.ym))} ${e.amount}万円（${(e.type||'reduction')==='reduction'?'返済額軽減型':'期間短縮型'}）`).join('　')}</div>
+              )}
+              <div className="note">
+                ※ 元利均等は毎月一定額を返済。元金均等は元本が一定で利息分が逓減します。<br/>
+                5年ルール：金利変動後も返済額を5年間固定。125%ルール：5年後の返済額増加を前回比125%以内に制限。
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="chart-block">
+                <div className="chart-title">ローン残高の推移（万円）</div>
+                <div className="chart-hint">← 横スクロールで全期間を確認できます →</div>
+                <ScrollableChart data={chartData} height={240}>
+                  {(width, height) => (
+                    <AreaChart width={width} height={height} data={chartData} margin={{top:8,right:16,left:4,bottom:4}}>
+                      <defs>
+                        <linearGradient id="gRem" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%"  stopColor="#1a1410" stopOpacity={0.2}/>
+                          <stop offset="95%" stopColor="#1a1410" stopOpacity={0.02}/>
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e0d9ce"/>
+                      <XAxis dataKey="key" tick={axisStyle} tickLine={false} axisLine={{stroke:"#c8bfae"}}
+                        interval={0} angle={-45} textAnchor="end" height={56}/>
+                      <YAxis tick={axisStyle} tickLine={false} axisLine={false} width={40}/>
+                      <Tooltip content={<CustomTooltip/>}/>
+                      {refLineKeys.map((l,i) => (
+                        <ReferenceLine key={i} x={l.key} stroke={l.color} strokeDasharray="4 3" strokeWidth={1.5}/>
+                      ))}
+                      <Area type="monotone" dataKey={baseline ? "残高（繰上あり）" : "残高"} stroke="#1a1410" strokeWidth={2} fill="url(#gRem)" name={baseline ? "残高（繰上あり）" : "残高"} dot={false}/>
+                      {baseline && (
+                        <Area type="monotone" dataKey="残高（繰上なし）" stroke="#c4420a" strokeWidth={1.5}
+                          strokeDasharray="5 3" fill="none" name="残高（繰上なし）" dot={false} connectNulls/>
+                      )}
+                    </AreaChart>
+                  )}
+                </ScrollableChart>
+              </div>
+              <div className="chart-block">
+                <div className="chart-title">累積返済内訳：元本 ＋ 利息（万円）</div>
+                <div className="chart-hint">← 横スクロールで全期間を確認できます →</div>
+                <ScrollableChart data={chartData} height={240}>
+                  {(width, height) => (
+                    <BarChart width={width} height={height} data={chartData} margin={{top:8,right:16,left:4,bottom:4}}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e0d9ce"/>
+                      <XAxis dataKey="key" tick={axisStyle} tickLine={false} axisLine={{stroke:"#c8bfae"}}
+                        interval={0} angle={-45} textAnchor="end" height={56}/>
+                      <YAxis tick={axisStyle} tickLine={false} axisLine={false} width={40}/>
+                      <Tooltip content={<CustomTooltip/>}/>
+                      <Legend wrapperStyle={{fontFamily:"'DM Mono',monospace",fontSize:"0.6rem"}}/>
+                      {refLineKeys.map((l,i) => (
+                        <ReferenceLine key={i} x={l.key} stroke={l.color} strokeDasharray="4 3" strokeWidth={1.5}/>
+                      ))}
+                      <Bar dataKey="累積元本" stackId="a" fill="#1a1410" name="累積元本"/>
+                      <Bar dataKey="累積利息" stackId="a" fill="#c4420a" name="累積利息" radius={[2,2,0,0]}/>
+                    </BarChart>
+                  )}
+                </ScrollableChart>
+              </div>
+              {paymentChartData.length > 0 && (
+                <div className="chart-block">
+                  <div className="chart-title">月次返済額の変化（返済額軽減型）（円）</div>
+                  <ScrollableChart data={paymentChartData} height={210}>
+                    {(width, height) => (
+                      <AreaChart width={width} height={height} data={paymentChartData} margin={{top:8,right:16,left:8,bottom:4}}>
+                        <defs>
+                          <linearGradient id="gPay" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%"  stopColor="#2a6e4e" stopOpacity={0.25}/>
+                            <stop offset="95%" stopColor="#2a6e4e" stopOpacity={0.03}/>
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#e0d9ce"/>
+                        <XAxis dataKey="key" tick={axisStyle} tickLine={false} axisLine={{stroke:"#c8bfae"}}
+                          interval={0} angle={-45} textAnchor="end" height={60}/>
+                        <YAxis tick={axisStyle} tickLine={false} axisLine={false} width={56}
+                          tickFormatter={v => v > 0 ? (v/10000).toFixed(0)+"万" : "0"}/>
+                        <Tooltip
+                          formatter={(v) => [fmt(v) + " 円", "月返済額"]}
+                          labelStyle={{fontFamily:"'DM Mono',monospace",fontSize:"0.7rem",color:"#b8932a"}}
+                          contentStyle={{background:"#1a1410",border:"1px solid #3a3028",borderRadius:2,
+                            fontFamily:"'DM Mono',monospace",fontSize:"0.7rem",color:"#f5f0e8"}}/>
+                        <Area type="stepAfter" dataKey="月返済額" stroke="#2a6e4e" strokeWidth={2}
+                          fill="url(#gPay)" name="月返済額" dot={{r:4,fill:"#2a6e4e",strokeWidth:0}}/>
+                      </AreaChart>
+                    )}
+                  </ScrollableChart>
+                </div>
+              )}
+              <div className="note">金色破線：金利変更タイミング　緑破線：繰上げ返済タイミング</div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+    const container = document.getElementById('root');
+    const root = ReactDOM.createRoot(container);
+    root.render(React.createElement(MortgageSimulator));
+  </script>
+</body>
+</html>
